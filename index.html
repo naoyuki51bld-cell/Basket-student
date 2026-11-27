@@ -5,7 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="theme-color" content="#e65100">
     <title>都留高男子バスケ部の軌跡 (選手用)</title>
-    <script src='https://cdn.jsdelivr.net/npm/fullcalendar@6.1.11/index.global.min.js'></script>
+    <!-- ⚡ 通信先への接続を先に始めておく（初回表示の短縮） -->
+    <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+    <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+    <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js">
+    <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js">
+    <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js">
+    <!-- ⚡ defer: カレンダー部品の読み込みで画面表示を止めない -->
+    <script defer src='https://cdn.jsdelivr.net/npm/fullcalendar@6.1.11/index.global.min.js'></script>
     <style>
         html, body { height: 100%; margin: 0; padding: 0; background-color: #fff8e1; font-family: 'Helvetica Neue', Arial, sans-serif; color: #333; -webkit-tap-highlight-color: transparent; }
         .container { display: flex; flex-direction: column; height: 100%; max-width: 600px; width: 100%; margin: 0 auto; background: white; box-shadow: 0 0 15px rgba(0,0,0,0.1); overflow: hidden; }
@@ -198,53 +206,70 @@
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
     import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js";
-    import { getFirestore, collection, getDocs, doc, setDoc, getDoc, updateDoc, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
+    import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, onSnapshot, writeBatch, collection, doc, setDoc, getDoc, updateDoc, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
 
     const firebaseConfig = { apiKey: "AIzaSyAAkU_rCv3qhu1hnYIKf2909eHsCGeFhko", authDomain: "share-basket-73d63.firebaseapp.com", projectId: "share-basket-73d63", storageBucket: "share-basket-73d63.firebasestorage.app", messagingSenderId: "46798696089", appId: "1:46798696089:web:0efca85070d97f5119d208" };
     const app = initializeApp(firebaseConfig);
-    const auth = getAuth(app); const db = getFirestore(app);
+    const auth = getAuth(app);
+    // ⚡ 端末内キャッシュ（IndexedDB）を有効化：2回目以降はキャッシュから即表示し、差分だけ通信する
+    let db;
+    try { db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+    catch (e) { db = getFirestore(app); }
+    // ⚡ 匿名ログインは裏で開始し、画面表示はそれを待たない
+    const authReady = signInAnonymously(auth).catch(e => { console.error("接続エラー", e); });
+
     let calendar, calendarView, globalSchedules = [], globalAttendances = [], globalMorning = [], globalMatches = [], globalPractices = [], globalStudents = [], globalTeachers = [], currentUser = null;
     let schedulesMap = {}; let morningSet = new Set(); let remarksSet = new Set(); 
 
     function getWeekday(dStr) { if(!dStr) return ''; const days = ['日','月','火','水','木','金','土']; return days[new Date(dStr).getDay()]; }
 
+    // ⚡ ログイン中の選手情報を端末に覚えておき、起動時の確認通信を待たずに画面を出す（パスワードは保存しない）
+    const PROFILE_KEY = 'basketball_user_profile';
+    function saveProfileCache(u) { try { localStorage.setItem(PROFILE_KEY, JSON.stringify({ id: u.id, name: u.name, grade: u.grade, number: u.number })); } catch(e) {} }
+    function readProfileCache(id) { try { const p = JSON.parse(localStorage.getItem(PROFILE_KEY) || 'null'); return (p && p.id === id) ? p : null; } catch(e) { return null; } }
+
     document.addEventListener('DOMContentLoaded', async () => {
+        const savedId = localStorage.getItem('basketball_user_id');
+        const cached = savedId ? readProfileCache(savedId) : null;
+        if (cached) { currentUser = { ...cached, role: 'student' }; showMainScreen(); return; }
         try {
             document.getElementById('authStatus').style.display = 'block';
-            await signInAnonymously(auth);
+            await authReady;
             document.getElementById('authStatus').style.display = 'none';
-            const savedId = localStorage.getItem('basketball_user_id');
-            if (savedId) { const docSnap = await getDoc(doc(db, "students", savedId)); if (docSnap.exists()) { currentUser = { id: savedId, ...docSnap.data(), role: 'student' }; showMainScreen(); return; } }
+            if (savedId) { const docSnap = await getDoc(doc(db, "students", savedId)); if (docSnap.exists()) { const { password, ...rest } = docSnap.data(); currentUser = { id: savedId, ...rest, role: 'student' }; saveProfileCache(currentUser); showMainScreen(); return; } }
             document.getElementById('authArea').style.display = 'flex';
         } catch(e) { document.getElementById('authStatus').innerText = "エラー"; }
     });
 
     window.toggleAuth = m => { document.getElementById('loginForm').style.display = m==='login'?'block':'none'; document.getElementById('registerForm').style.display = m==='register'?'block':'none'; };
-    window.register = async () => { const id = document.getElementById('regId').value, pass = document.getElementById('regPass').value, name = document.getElementById('regName').value; if(!id||!pass||!name) return alert("入力必須"); const ref = doc(db, "students", id); if((await getDoc(ref)).exists()) return alert("ID使用済み"); await setDoc(ref, {password:pass, name:name, grade:"1年", number:""}); localStorage.setItem('basketball_user_id', id); currentUser={id:id, name:name, grade:"1年", number:"", role:'student'}; showMainScreen(); };
-    window.login = async () => { const id = document.getElementById('loginId').value, pass = document.getElementById('loginPass').value; const snap = await getDoc(doc(db, "students", id)); if(snap.exists() && snap.data().password===pass) { localStorage.setItem('basketball_user_id', id); currentUser={id:id, ...snap.data(), role:'student'}; showMainScreen(); } else alert("エラー"); };
-    window.logout = () => { if(confirm("ログアウト?")) { localStorage.removeItem('basketball_user_id'); location.reload(); } };
+    window.register = async () => { const id = document.getElementById('regId').value, pass = document.getElementById('regPass').value, name = document.getElementById('regName').value; if(!id||!pass||!name) return alert("入力必須"); await authReady; const ref = doc(db, "students", id); if((await getDoc(ref)).exists()) return alert("ID使用済み"); await setDoc(ref, {password:pass, name:name, grade:"1年", number:""}); localStorage.setItem('basketball_user_id', id); currentUser={id:id, name:name, grade:"1年", number:"", role:'student'}; saveProfileCache(currentUser); showMainScreen(); };
+    window.login = async () => { const id = document.getElementById('loginId').value, pass = document.getElementById('loginPass').value; if(!id) return alert("エラー"); await authReady; const snap = await getDoc(doc(db, "students", id)); if(snap.exists() && snap.data().password===pass) { localStorage.setItem('basketball_user_id', id); const { password, ...rest } = snap.data(); currentUser={id:id, ...rest, role:'student'}; saveProfileCache(currentUser); showMainScreen(); } else alert("エラー"); };
+    window.logout = () => { if(confirm("ログアウト?")) { localStorage.removeItem('basketball_user_id'); localStorage.removeItem(PROFILE_KEY); location.reload(); } };
 
     function initDateDropdowns() {
         const now = new Date(new Date().getTime() - new Date().getTimezoneOffset()*60000);
         const yyyy = now.toISOString().substring(0,4); const mm = parseInt(now.toISOString().substring(5,7), 10); const dd = parseInt(now.toISOString().substring(8,10), 10);
         const ySel = document.getElementById('viewAttYear'), mSel = document.getElementById('viewAttMonth'), dSel = document.getElementById('viewAttDay');
-        ySel.innerHTML = ''; mSel.innerHTML = ''; dSel.innerHTML = '';
-        for(let y=2024; y<=2030; y++) ySel.innerHTML += `<option value="${y}">${y}</option>`;
-        for(let m=1; m<=12; m++) mSel.innerHTML += `<option value="${m.toString().padStart(2,'0')}">${m}</option>`;
-        for(let d=1; d<=31; d++) dSel.innerHTML += `<option value="${d.toString().padStart(2,'0')}">${d}</option>`;
+        const opts = (from, to, pad) => { let h = ''; for (let v = from; v <= to; v++) { const s = pad ? v.toString().padStart(2,'0') : String(v); h += `<option value="${s}">${v}</option>`; } return h; };
+        ySel.innerHTML = opts(2024, 2030, false); mSel.innerHTML = opts(1, 12, true); dSel.innerHTML = opts(1, 31, true);
         ySel.value = yyyy; mSel.value = mm.toString().padStart(2,'0'); dSel.value = dd.toString().padStart(2,'0');
+    }
+
+    function renderUserHeader() {
+        document.getElementById('dispName').innerText = currentUser.name; document.getElementById('dispGrade').innerText = currentUser.grade; document.getElementById('dispNum').innerText = currentUser.number || '-';
     }
 
     async function showMainScreen() {
         document.getElementById('authArea').style.display = 'none'; document.getElementById('mainArea').style.display = 'flex';
-        document.getElementById('dispName').innerText = currentUser.name; document.getElementById('dispGrade').innerText = currentUser.grade; document.getElementById('dispNum').innerText = currentUser.number || '-';
+        renderUserHeader();
         document.getElementById('profGrade').value = currentUser.grade; document.getElementById('profNum').value = currentUser.number;
         initDateDropdowns();
-        await loadAllData(); initCalendarView(); initCalendarInput();
+        // ⚡ カレンダーの枠を先に出し、データは届き次第流し込む
+        initCalendarView(); initCalendarInput();
+        await loadAllData(); refreshCalendars();
     }
 
-    async function loadScheduleLogs() {
-        const snap = await getDocs(query(collection(db, "schedule_logs"), orderBy("timestamp", "desc"), limit(10)));
+    function renderScheduleLogs(snap) {
         let html = "";
         snap.forEach(d => {
             const data = d.data(); const dt = new Date(data.timestamp).toLocaleString('ja-JP', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
@@ -253,43 +278,94 @@
         document.getElementById('scheduleHistoryList').innerHTML = html || "履歴はありません";
     }
 
-    async function loadSettings() {
-        const snap = await getDoc(doc(db, "settings", "general"));
-        if(snap.exists() && snap.data().noticeVisible && snap.data().noticeText) { document.getElementById('noticeArea').style.display = 'block'; document.getElementById('noticeContent').innerText = snap.data().noticeText; } else { document.getElementById('noticeArea').style.display = 'none'; }
+    function applySettings(data) {
+        if(data && data.noticeVisible && data.noticeText) { document.getElementById('noticeArea').style.display = 'block'; document.getElementById('noticeContent').innerText = data.noticeText; } else { document.getElementById('noticeArea').style.display = 'none'; }
     }
 
-    async function loadAllData() {
-        await loadSettings();
-        const [schedSnap, attSnap, mornSnap, matchSnap, pracSnap, studSnap, teachSnap] = await Promise.all([
-            getDocs(collection(db, "schedules")), getDocs(collection(db, "attendance")), getDocs(collection(db, "morning")),
-            getDocs(query(collection(db, "matches"), orderBy("date", "desc"))), getDocs(collection(db, "practices")), getDocs(collection(db, "students")), getDocs(collection(db, "teachers"))
-        ]);
-
-        globalSchedules = schedSnap.docs.map(d=>({id:d.id, ...d.data()}));
-        globalAttendances = attSnap.docs.map(d=>d.data());
-        globalMorning = mornSnap.docs.map(d=>d.id);
-        globalMatches = matchSnap.docs.map(d=>({id:d.id, ...d.data()}));
-        globalPractices = pracSnap.docs.map(d=>({id:d.id, ...d.data()}));
-        globalStudents = studSnap.docs.map(d=>({id:d.id, ...d.data()})).sort((a,b)=>(parseInt(a.number)||999)-(parseInt(b.number)||999));
-        globalTeachers = teachSnap.docs.map(d=>({id:d.id, ...d.data()}));
-
+    function rebuildScheduleIndex() {
         schedulesMap = {}; remarksSet = new Set();
         globalSchedules.forEach(s => { 
             if (!schedulesMap[s.date]) schedulesMap[s.date] = []; 
             schedulesMap[s.date].push(s); 
             if(s.remarks) remarksSet.add(s.date);
         });
-        morningSet = new Set(globalMorning);
+    }
 
+    // 選択中の値を保ったまま月の選択肢を作り直す
+    function fillSelect(sel, firstOption, values, label) {
+        const prev = sel.value;
+        sel.innerHTML = firstOption + values.map(v => `<option value="${v}">${label(v)}</option>`).join('');
+        if (prev && values.includes(prev)) sel.value = prev;
+    }
+    function rebuildSelects() {
         const months = [...new Set(globalSchedules.map(s => s.date.substring(0, 7)))].sort();
-        const selMonth = document.getElementById('monthSelect'); selMonth.innerHTML = '<option value="">-- 月を選択 --</option>';
-        months.forEach(m => selMonth.innerHTML += `<option value="${m}">${m.replace('-','年')}月</option>`);
-        
+        fillSelect(document.getElementById('monthSelect'), '<option value="">-- 月を選択 --</option>', months, m => `${m.replace('-','年')}月`);
         const pMonths = [...new Set(globalPractices.map(p => p.date.substring(0, 7)))].sort().reverse();
-        const pSel = document.getElementById('practiceMonthSelect'); pSel.innerHTML = '<option value="">-- 選択 --</option>';
-        pMonths.forEach(m => pSel.innerHTML += `<option value="${m}">${m.replace('-','年')}月</option>`);
+        fillSelect(document.getElementById('practiceMonthSelect'), '<option value="">-- 選択 --</option>', pMonths, m => `${m.replace('-','年')}月`);
+    }
 
-        await loadScheduleLogs();
+    // 自分のアカウントが更新・削除された場合に反映する
+    function syncCurrentUser(snap) {
+        if (!currentUser) return;
+        const me = globalStudents.find(s => s.id === currentUser.id);
+        if (me) {
+            if (me.name !== currentUser.name || me.grade !== currentUser.grade || me.number !== currentUser.number) {
+                currentUser = { ...currentUser, name: me.name, grade: me.grade, number: me.number };
+                saveProfileCache(currentUser); renderUserHeader();
+            }
+        } else if (!snap.metadata.fromCache) {
+            localStorage.removeItem('basketball_user_id'); localStorage.removeItem(PROFILE_KEY); location.reload();
+        }
+    }
+
+    // ⚡ リアルタイム同期：保存のたびに全件を取り直す代わりに、変更があった分だけ自動で反映する
+    let liveReady = null, uiTimer = null; const pendingUi = new Set();
+    function queueUi(name) { pendingUi.add(name); if (uiTimer) return; uiTimer = setTimeout(() => { uiTimer = null; const changed = new Set(pendingUi); pendingUi.clear(); onLiveChange(changed); }, 80); }
+    function listen(name, target, apply) {
+        return new Promise(resolve => {
+            let first = true;
+            onSnapshot(target, snap => { apply(snap); queueUi(name); if (first) { first = false; resolve(); } },
+                err => { console.error(name, err); if (first) { first = false; resolve(); } });
+        });
+    }
+    function startLive() {
+        if (liveReady) return liveReady;
+        liveReady = authReady.then(() => Promise.all([
+            listen('settings', doc(db, "settings", "general"), s => applySettings(s.exists() ? s.data() : null)),
+            listen('logs', query(collection(db, "schedule_logs"), orderBy("timestamp", "desc"), limit(10)), s => renderScheduleLogs(s)),
+            listen('schedules', collection(db, "schedules"), s => { globalSchedules = s.docs.map(d=>({id:d.id, ...d.data()})); rebuildScheduleIndex(); }),
+            listen('attendance', collection(db, "attendance"), s => { globalAttendances = s.docs.map(d=>d.data()); }),
+            listen('morning', collection(db, "morning"), s => { globalMorning = s.docs.map(d=>d.id); morningSet = new Set(globalMorning); }),
+            listen('matches', query(collection(db, "matches"), orderBy("date", "desc")), s => { globalMatches = s.docs.map(d=>({id:d.id, ...d.data()})); }),
+            listen('practices', collection(db, "practices"), s => { globalPractices = s.docs.map(d=>({id:d.id, ...d.data()})); }),
+            listen('students', collection(db, "students"), s => { globalStudents = s.docs.map(d=>({id:d.id, ...d.data()})).sort((a,b)=>(parseInt(a.number)||999)-(parseInt(b.number)||999)); syncCurrentUser(s); }),
+            listen('teachers', collection(db, "teachers"), s => { globalTeachers = s.docs.map(d=>({id:d.id, ...d.data()})); })
+        ]));
+        return liveReady;
+    }
+    // 互換用：初回同期が終わるまで待つだけ（2回目以降は一瞬で終わる）
+    async function loadAllData() { await startLive(); }
+
+    function refreshCalendars() {
+        [calendarView, calendar].forEach(cal => {
+            if (!cal) return;
+            cal.batchRendering(() => { cal.removeAllEventSources(); cal.addEventSource(getEvents()); });
+            cal.render();
+        });
+    }
+    // 開いている詳細・入力途中の文字を消さないよう、何も触っていない時だけ自動で描き直す
+    function isPristine(el) {
+        if (!el || !el.classList.contains('active')) return false;
+        if ([...el.querySelectorAll('[id^="details-"], [id^="prac-day-"]')].some(x => x.style.display === 'block')) return false;
+        if ([...el.querySelectorAll('textarea, input[type="text"]')].some(x => x.value)) return false;
+        return true;
+    }
+    function onLiveChange(changed) {
+        if (changed.has('schedules') || changed.has('morning')) refreshCalendars();
+        if (changed.has('schedules') || changed.has('practices')) rebuildSelects();
+        if ((changed.has('attendance') || changed.has('students') || changed.has('teachers')) && isPristine(document.getElementById('tab-view-att'))) window.renderViewAtt();
+        if (changed.has('matches') && isPristine(document.getElementById('tab-view-match'))) window.loadMatches();
+        if (changed.has('practices') && isPristine(document.getElementById('tab-view-practice'))) window.renderPracticeDays();
     }
 
     window.openTab = function(evt, tabId) {
@@ -387,20 +463,22 @@
     };
 
     window.submitBatch = async () => {
-        const btn = document.getElementById('btnBatchSubmit'); btn.innerText = "送信中...";
+        const btn = document.getElementById('btnBatchSubmit'); btn.innerText = "送信中..."; btn.disabled = true;
         try {
-            const inputs = document.querySelectorAll('.b-date');
+            // ⚡ 1件ずつ順番に送る代わりに、まとめて1回の通信で送信する
+            const inputs = document.querySelectorAll('.b-date'); const batch = writeBatch(db);
             for(let i of inputs) {
                 const id = i.getAttribute('data-id'), d = i.value, st = document.querySelector(`input[name="b_${id}"]:checked`).value, re = document.getElementById(`re_${id}`).value;
-                await setDoc(doc(db, "attendance", `${d}_${currentUser.name}`), { date: d, name: currentUser.name, status: st, reason: re, updatedAt: new Date() });
+                batch.set(doc(db, "attendance", `${d}_${currentUser.name}`), { date: d, name: currentUser.name, status: st, reason: re, updatedAt: new Date() });
                 let idx = globalAttendances.findIndex(a => a.date === d && a.name === currentUser.name);
                 if(idx >= 0) globalAttendances[idx] = { date: d, name: currentUser.name, status: st, reason: re }; else globalAttendances.push({ date: d, name: currentUser.name, status: st, reason: re });
             }
+            await batch.commit();
             alert("一括送信しました");
-        } catch (e) { alert("エラーが発生しました。"); } finally { btn.innerText = "一括で送信する"; }
+        } catch (e) { alert("エラーが発生しました。"); } finally { btn.innerText = "一括で送信する"; btn.disabled = false; }
     };
 
-    window.saveProfile = async () => { const g = document.getElementById('profGrade').value, n = document.getElementById('profNum').value; await updateDoc(doc(db, "students", currentUser.id), { grade: g, number: n }); currentUser.grade=g; currentUser.number=n; alert("更新しました"); location.reload(); };
+    window.saveProfile = async () => { const g = document.getElementById('profGrade').value, n = document.getElementById('profNum').value; await updateDoc(doc(db, "students", currentUser.id), { grade: g, number: n }); currentUser.grade=g; currentUser.number=n; saveProfileCache(currentUser); renderUserHeader(); alert("更新しました"); };
 
     // --- 出欠確認 (全体リスト表示) ---
     window.reloadAttendance = async function() { document.getElementById('viewAttListArea').innerHTML = "最新読込中..."; await loadAllData(); window.renderViewAtt(); };
@@ -439,7 +517,7 @@
         globalMatches.forEach(m => {
             if(filter !== 'すべて' && m.type !== filter) return;
             const res = m.scoreOurs > m.scoreTheirs ? "<span style='color:red'>勝利</span>" : (m.scoreOurs < m.scoreTheirs ? "<span style='color:blue'>敗北</span>" : "引分");
-            let imgHtml = m.imageUrl ? `<img src="${m.imageUrl}" style="max-width:100%; border-radius:4px; margin-top:10px;">` : '';
+            let imgHtml = m.imageUrl ? `<img src="${m.imageUrl}" loading="lazy" decoding="async" style="max-width:100%; border-radius:4px; margin-top:10px;">` : '';
             let linksHtml = ""; for(let i=1; i<=5; i++) if(m['linkUrl'+i]) linksHtml += `<a href="${m['linkUrl'+i]}" target="_blank" style="display:inline-block; margin-right:15px; margin-bottom:8px; color:#1a237e;">🔗 ${m['linkTitle'+i]||'リンク'+i}</a>`;
             if(linksHtml) linksHtml = `<div style="margin:10px 0; font-size:12px; background:#f9f9f9; padding:8px; border-radius:4px;">${linksHtml}</div>`;
             
@@ -551,4 +629,4 @@
     };
 </script>
 </body>
-</html>
+</html>
